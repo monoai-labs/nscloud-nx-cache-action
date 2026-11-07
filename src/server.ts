@@ -329,7 +329,18 @@ export async function startServer(options: {
 
         const length = req.headers['content-length'];
         if (length !== undefined && Number(length) > options.local.maxBytes) {
-          res.writeHead(HttpStatus.PayloadTooLarge, { Connection: 'close' }).end();
+          options.record({
+            operation,
+            tier: CacheTier.Error,
+            hash,
+            errorCode: errorCode(new Error('Archive exceeds byte limit')),
+            durationMs: performance.now() - started,
+          });
+          res
+            .writeHead(options.failOpen ? HttpStatus.Ok : HttpStatus.PayloadTooLarge, {
+              Connection: 'close',
+            })
+            .end();
           return;
         }
 

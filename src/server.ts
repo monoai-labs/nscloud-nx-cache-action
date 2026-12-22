@@ -6,7 +6,7 @@ import { stat } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { RemoteStore } from './artifact-store.js';
-import { CacheIntegrityError, type LocalStore } from './local-store.js';
+import { CacheArchiveSizeError, CacheIntegrityError, type LocalStore } from './local-store.js';
 import type { RecordEvent } from './metrics.js';
 import { errorCode, CacheOperation, CacheTier } from './metrics.js';
 import { PublicationQueue, type PublicationSlot } from './publication-queue.js';
@@ -327,13 +327,29 @@ export async function startServer(options: {
           return;
         }
 
-        const length = req.headers['content-length'];
-        if (length !== undefined && Number(length) > options.local.maxBytes) {
+        let stored;
+        try {
+          const length = req.headers['content-length'];
+          if (length !== undefined && Number(length) > options.local.maxBytes) {
+            throw new CacheArchiveSizeError();
+          }
+
+          // Keep the response writable when receive stops reading an oversized upload.
+          const chunks = req.iterator({ destroyOnReturn: false });
+          stored = await untilAbort(
+            options.local.receive(hash, chunks, controller.signal),
+            controller.signal,
+          );
+        } catch (error) {
+          if (!(error instanceof CacheArchiveSizeError)) {
+            throw error;
+          }
+
           options.record({
             operation,
             tier: CacheTier.Error,
             hash,
-            errorCode: errorCode(new Error('Archive exceeds byte limit')),
+            errorCode: errorCode(error),
             durationMs: performance.now() - started,
           });
           res
@@ -344,10 +360,6 @@ export async function startServer(options: {
           return;
         }
 
-        const stored = await untilAbort(
-          options.local.receive(hash, req, controller.signal),
-          controller.signal,
-        );
         let created = stored.created;
         const remote = options.remoteReadOnly ? undefined : options.remote;
         const uploadBytes = remote ? (await stat(stored.file)).size : 0;

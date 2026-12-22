@@ -11,114 +11,161 @@ import { HttpMethod } from '../src/http.js';
 import { CacheTier, CacheOperation } from '../src/metrics.js';
 import { SECOND_MS } from '../src/units.js';
 
-const REQUEST_CLEANUP_POLL_INTERVAL_MS = 10;
-const REQUEST_CLEANUP_POLL_ATTEMPTS = 20;
+type UploadMode = 'declared' | 'chunked' | 'unfinished chunked';
 
-for (const declared of [true, false]) {
-  test(`configured fail-open discards ${declared ? 'declared' : 'chunked'} oversized PUTs`, () =>
-    sandbox(async (directory) => {
-      const accepted = 'accepted';
-      const oversized = 'too large';
-      const maxBytes = Buffer.byteLength(accepted);
-      assert.ok(Buffer.byteLength(oversized) > maxBytes);
-      const events: CacheEvent[] = [];
-      const publications: { hash: string; body: string }[] = [];
-      const store = new LocalStore(directory, maxBytes);
-      const remote: RemoteStore = {
-        async get() {
-          return null;
+function oversizedUpload(
+  url: string,
+  headers: { authorization: string },
+  mode: UploadMode,
+  accepted: string,
+): Promise<{ status: number; connection: string | undefined }> {
+  return new Promise((resolve, reject) => {
+    const upload = request(
+      url,
+      {
+        method: HttpMethod.Put,
+        headers: {
+          ...headers,
+          ...(mode === 'declared' ? { 'content-length': Buffer.byteLength(`${accepted}!`) } : {}),
         },
-        async put(hash, file) {
-          publications.push({ hash, body: await readFile(file, 'utf8') });
-          return true;
-        },
-      };
-      const server = await startConfiguredServer(
-        {
-          NX_ARCHIVE_DIRECTORY: directory,
-          NX_ARTIFACT_PREFIX: 'test/prefix',
-          NX_CACHE_ARCHIVE_BYTES: String(maxBytes),
-        },
-        (event) => events.push(event),
-        async () => remote,
-      );
-      const headers = { authorization: `Bearer ${server.token}` };
-
-      try {
-        const status = await new Promise<number>((resolve, reject) => {
-          const upload = request(
-            `${server.url}/v1/cache/large`,
-            {
-              method: HttpMethod.Put,
-              headers: {
-                ...headers,
-                ...(declared ? { 'content-length': Buffer.byteLength(oversized) } : {}),
-              },
-              signal: AbortSignal.timeout(5 * SECOND_MS),
-            },
-            (response) => {
-              response.once('error', reject);
-              response.once('end', () => resolve(response.statusCode ?? 0));
-              response.resume();
-            },
-          );
-          upload.once('error', reject);
-          upload.write(oversized);
-          upload.end();
+        signal: AbortSignal.timeout(5 * SECOND_MS),
+      },
+      (response) => {
+        response.once('error', reject);
+        response.once('end', () => {
+          upload.destroy();
+          resolve({ status: response.statusCode ?? 0, connection: response.headers.connection });
         });
-        assert.equal(status, 200);
-        await server.drain();
-        assert.equal(await store.get('large'), null);
-        const readEntries = () =>
-          archiveNames(store.directory).catch((error: unknown) => {
-            if (isCode(error, 'ENOENT')) {
-              return [];
-            }
-            throw error;
-          });
-        let entries = await readEntries();
-        for (
-          let attempt = 0;
-          attempt < REQUEST_CLEANUP_POLL_ATTEMPTS && entries.length;
-          attempt++
-        ) {
-          await new Promise((resolve) => setTimeout(resolve, REQUEST_CLEANUP_POLL_INTERVAL_MS));
-          entries = await readEntries();
-        }
-        assert.deepEqual(entries, []);
-        assert.deepEqual(publications, []);
-        assert.deepEqual(
-          events.map(({ operation, tier, hash, errorCode }) => ({
-            operation,
-            tier,
-            hash,
-            errorCode,
-          })),
-          [
-            {
-              operation: CacheOperation.Put,
-              tier: CacheTier.Error,
-              hash: 'large',
-              errorCode: declared ? 'cache-operation' : 'timeout',
-            },
-          ],
-        );
-
-        const next = await fetch(`${server.url}/v1/cache/bounded`, {
-          method: HttpMethod.Put,
-          headers,
-          body: accepted,
-        });
-        assert.equal(next.status, 200);
-        await server.drain();
-        assert.deepEqual(publications, [{ hash: 'bounded', body: accepted }]);
-        assert.equal(await readFile((await store.get('bounded')) ?? '', 'utf8'), accepted);
-        assert.equal(await store.get('large'), null);
-      } finally {
-        await server.close();
-      }
-    }));
+        response.resume();
+      },
+    );
+    upload.once('error', reject);
+    upload.write(accepted);
+    upload.write('!');
+    if (mode !== 'unfinished chunked') {
+      upload.end();
+    }
+  });
 }
+
+const uploadModes: UploadMode[] = ['declared', 'chunked', 'unfinished chunked'];
+for (const mode of uploadModes) {
+  for (const strict of [false, true]) {
+    test(`configured ${strict ? 'strict' : 'fail-open'} discards ${mode} oversized PUTs`, () =>
+      sandbox(async (directory) => {
+        const accepted = 'accepted';
+        const maxBytes = Buffer.byteLength(accepted);
+        const events: CacheEvent[] = [];
+        const publications: { hash: string; body: string }[] = [];
+        const store = new LocalStore(directory, maxBytes);
+        const remote: RemoteStore = {
+          async get() {
+            return null;
+          },
+          async put(hash, file) {
+            publications.push({ hash, body: await readFile(file, 'utf8') });
+            return true;
+          },
+        };
+        const server = await startConfiguredServer(
+          {
+            NX_ARCHIVE_DIRECTORY: directory,
+            NX_ARTIFACT_PREFIX: 'test/prefix',
+            NX_CACHE_ARCHIVE_BYTES: String(maxBytes),
+            ...(strict ? { NX_CACHE_FAILURE_MODE: 'strict' } : {}),
+          },
+          (event) => events.push(event),
+          async () => remote,
+        );
+        const headers = { authorization: `Bearer ${server.token}` };
+
+        try {
+          const response = await oversizedUpload(
+            `${server.url}/v1/cache/large`,
+            headers,
+            mode,
+            accepted,
+          );
+          assert.equal(response.status, strict ? 413 : 200);
+          assert.equal(response.connection, 'close');
+          assert.deepEqual(
+            events.map(({ operation, tier, hash, errorCode }) => ({
+              operation,
+              tier,
+              hash,
+              errorCode,
+            })),
+            [
+              {
+                operation: CacheOperation.Put,
+                tier: CacheTier.Error,
+                hash: 'large',
+                errorCode: 'cache-operation',
+              },
+            ],
+          );
+          await server.drain();
+          assert.equal(await store.get('large'), null);
+          assert.deepEqual(
+            await archiveNames(store.directory).catch((error: unknown) => {
+              if (isCode(error, 'ENOENT')) {
+                return [];
+              }
+              throw error;
+            }),
+            [],
+          );
+          assert.deepEqual(publications, []);
+
+          const next = await fetch(`${server.url}/v1/cache/large`, {
+            method: HttpMethod.Put,
+            headers,
+            body: accepted,
+          });
+          assert.equal(next.status, 200);
+          await server.drain();
+          assert.deepEqual(publications, [{ hash: 'large', body: accepted }]);
+          assert.equal(await readFile((await store.get('large')) ?? '', 'utf8'), accepted);
+        } finally {
+          await server.close();
+        }
+      }));
+  }
+}
+
+test('authorization and global read-only policy precede fail-open oversized PUTs', () =>
+  sandbox(async (directory) => {
+    const events: CacheEvent[] = [];
+    const server = await startConfiguredServer(
+      {
+        NX_ARCHIVE_DIRECTORY: directory,
+        NX_CACHE_ACCESS: 'read-only',
+        NX_CACHE_ARCHIVE_BYTES: '2',
+      },
+      (event) => events.push(event),
+    );
+
+    try {
+      const url = `${server.url}/v1/cache/large`;
+      const unauthorized = await fetch(url, { method: HttpMethod.Put, body: 'too large' });
+      assert.equal(unauthorized.status, 401);
+      assert.deepEqual(events, []);
+
+      const forbidden = await fetch(url, {
+        method: HttpMethod.Put,
+        headers: { authorization: `Bearer ${server.token}` },
+        body: 'too large',
+      });
+      assert.equal(forbidden.status, 403);
+      assert.deepEqual(
+        events.map(({ operation, tier }) => ({ operation, tier })),
+        [{ operation: CacheOperation.Put, tier: CacheTier.ReadOnly }],
+      );
+      assert.equal(await new LocalStore(directory, 2).get('large'), null);
+    } finally {
+      await server.close();
+    }
+  }));
 
 test('remote read-only accepts local writes, reads remote, and skips publication', () =>
   sandbox(async (directory) => {

@@ -1,6 +1,6 @@
 {
   "name": "@monoai/nscloud-nx-cache-action",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "CLI tools for Nx HTTP caching across local development, Namespace runners and hosted builds, with local archives, shared Artifact Storage and short-lived build credentials.",
   "license": "MIT",
   "type": "module",

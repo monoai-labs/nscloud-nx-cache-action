@@ -27,6 +27,12 @@ export function validateHash(hash: string): void {
 
 export class CacheIntegrityError extends Error {}
 
+export class CacheArchiveSizeError extends Error {
+  constructor() {
+    super('Archive exceeds byte limit');
+  }
+}
+
 interface ArchiveMetadata {
   version: typeof ARCHIVE_METADATA_VERSION;
   bytes: number;
@@ -348,7 +354,7 @@ export class LocalStore {
 
           bytes += chunk.length;
           if (bytes > this.maxBytes) {
-            throw new Error('Archive exceeds byte limit');
+            throw new CacheArchiveSizeError();
           }
 
           digest.update(chunk);

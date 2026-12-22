@@ -3,10 +3,10 @@ import { MINUTE_MS, SECOND_MS } from './units.js';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import { pipeline } from 'node:stream/promises';
+import { finished, pipeline } from 'node:stream/promises';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { RemoteStore } from './artifact-store.js';
-import { CacheIntegrityError, type LocalStore } from './local-store.js';
+import { CacheArchiveSizeError, CacheIntegrityError, type LocalStore } from './local-store.js';
 import type { RecordEvent } from './metrics.js';
 import { errorCode, CacheOperation, CacheTier } from './metrics.js';
 import { PublicationQueue, type PublicationSlot } from './publication-queue.js';
@@ -327,16 +327,55 @@ export async function startServer(options: {
           return;
         }
 
-        const length = req.headers['content-length'];
-        if (length !== undefined && Number(length) > options.local.maxBytes) {
-          res.writeHead(HttpStatus.PayloadTooLarge, { Connection: 'close' }).end();
+        let stored;
+        try {
+          const length = req.headers['content-length'];
+          if (length !== undefined && Number(length) > options.local.maxBytes) {
+            throw new CacheArchiveSizeError();
+          }
+
+          // Keep the response writable when receive stops reading an oversized upload.
+          const chunks = req.iterator({ destroyOnReturn: false });
+          stored = await untilAbort(
+            options.local.receive(hash, chunks, controller.signal),
+            controller.signal,
+          );
+        } catch (error) {
+          if (!(error instanceof CacheArchiveSizeError)) {
+            throw error;
+          }
+
+          options.record({
+            operation,
+            tier: CacheTier.Error,
+            hash,
+            errorCode: errorCode(error),
+            durationMs: performance.now() - started,
+          });
+          res.writeHead(options.failOpen ? HttpStatus.Ok : HttpStatus.PayloadTooLarge, {
+            Connection: 'close',
+            'Content-Length': 0,
+          });
+
+          // Flush the empty response before closing so clients still sending data can receive it.
+          res.flushHeaders();
+
+          if (!req.readableEnded && !req.destroyed) {
+            try {
+              req.resume();
+              await finished(req, { cleanup: true, signal: controller.signal });
+            } catch {
+              res.destroy();
+              return;
+            }
+          }
+
+          if (!res.destroyed) {
+            res.end();
+          }
           return;
         }
 
-        const stored = await untilAbort(
-          options.local.receive(hash, req, controller.signal),
-          controller.signal,
-        );
         let created = stored.created;
         const remote = options.remoteReadOnly ? undefined : options.remote;
         const uploadBytes = remote ? (await stat(stored.file)).size : 0;
@@ -428,6 +467,16 @@ export async function startServer(options: {
       });
 
       if (!res.destroyed && !res.headersSent) {
+        // A partially read body must drain before the connection can be reused.
+        if (
+          req.method === HttpMethod.Put &&
+          !controller.signal.aborted &&
+          !req.destroyed &&
+          !req.readableEnded
+        ) {
+          req.resume();
+        }
+
         res
           .writeHead(
             options.failOpen

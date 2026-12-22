@@ -90,3 +90,6 @@ changing dependency pins.
 When updating Nx, regenerate the synthetic corpus and update its runtime pin in
 `schemas/restoration-profile.schema.json`. The corpus tests compare full runtime
 metadata as well as archive structure and size calibration.
+
+Oversized local-cache PUTs acknowledge discarded writes in fail-open mode and retain
+HTTP 413 in strict mode; Artifact read-only still permits local PUTs.

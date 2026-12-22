@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { connect } from 'node:net';
+import { Agent, request } from 'node:http';
 import { LocalStore } from '../src/local-store.js';
 import { startServer } from '../src/server.js';
 import type { RemoteStore } from '../src/artifact-store.js';
@@ -11,7 +12,7 @@ import type { CacheEvent } from '../src/metrics.js';
 import { archiveNames, chunks, deferred, withTemporaryDirectory as sandbox } from './helpers.js';
 import { HttpMethod, HttpStatus } from '../src/http.js';
 import { CacheTier, CacheOperation } from '../src/metrics.js';
-import { SECOND_MS } from '../src/units.js';
+import { MEBIBYTE, SECOND_MS } from '../src/units.js';
 
 const QUEUE_OBSERVATION_DELAY_MS = 20;
 const REMOTE_LOOKUP_LATENCY_MS = 30;
@@ -404,6 +405,91 @@ test('local ENOSPC after a successful remote GET is a local error', () =>
       await server.close();
     }
   }));
+
+for (const failOpen of [true, false]) {
+  test(`local PUT failure with unread body permits the next request (${failOpen ? 'fail-open' : 'strict'})`, () =>
+    sandbox(async (directory) => {
+      class FullStore extends LocalStore {
+        override async receive(
+          hash: string,
+          body: AsyncIterable<Uint8Array>,
+          signal?: AbortSignal,
+        ): Promise<{ file: string; created: boolean; bytes: number }> {
+          if (hash !== 'failed') {
+            return super.receive(hash, body, signal);
+          }
+
+          for await (const chunk of body) {
+            assert.ok(chunk.length > 0 && chunk.length < MEBIBYTE);
+            throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+          }
+          throw new Error('Expected an upload chunk');
+        }
+      }
+
+      const events: CacheEvent[] = [];
+      const store = new FullStore(directory, 2 * MEBIBYTE);
+      const server = await startServer({
+        local: store,
+        failOpen,
+        record: (event) => events.push(event),
+      });
+      const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+      const put = (hash: string, body: Buffer) =>
+        new Promise<{ status: number | undefined; connection: string | undefined }>(
+          (resolve, reject) => {
+            const upload = request(
+              `${server.url}/v1/cache/${hash}`,
+              {
+                agent,
+                method: HttpMethod.Put,
+                headers: { authorization: `Bearer ${server.token}`, 'content-length': body.length },
+                signal: AbortSignal.timeout(5 * SECOND_MS),
+              },
+              (response) => {
+                response.once('error', reject);
+                response.once('end', () =>
+                  resolve({ status: response.statusCode, connection: response.headers.connection }),
+                );
+                response.resume();
+              },
+            );
+            upload.once('error', reject);
+            upload.end(body);
+          },
+        );
+
+      try {
+        const failed = await put('failed', Buffer.alloc(MEBIBYTE));
+        assert.equal(failed.status, failOpen ? 200 : 500);
+        assert.deepEqual(
+          events.map(({ operation, tier, hash, errorCode }) => ({
+            operation,
+            tier,
+            hash,
+            errorCode,
+          })),
+          [
+            {
+              operation: CacheOperation.Put,
+              tier: CacheTier.Error,
+              hash: 'failed',
+              errorCode: 'ENOSPC',
+            },
+          ],
+        );
+
+        const next = await put('healthy', Buffer.from('archive'));
+        assert.equal(next.status, 200);
+        assert.equal(failed.connection, 'keep-alive');
+        assert.equal(await store.get('failed'), null);
+        assert.equal(await readFile((await store.get('healthy')) ?? '', 'utf8'), 'archive');
+      } finally {
+        agent.destroy();
+        await server.close();
+      }
+    }));
+}
 
 test('declared oversized uploads are rejected before archive creation', () =>
   sandbox(async (directory) => {

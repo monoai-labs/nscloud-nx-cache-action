@@ -451,6 +451,16 @@ export async function startServer(options: {
       });
 
       if (!res.destroyed && !res.headersSent) {
+        // A partially read body must drain before the connection can be reused.
+        if (
+          req.method === HttpMethod.Put &&
+          !controller.signal.aborted &&
+          !req.destroyed &&
+          !req.readableEnded
+        ) {
+          req.resume();
+        }
+
         res
           .writeHead(
             options.failOpen

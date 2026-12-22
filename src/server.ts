@@ -3,7 +3,7 @@ import { MINUTE_MS, SECOND_MS } from './units.js';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import { pipeline } from 'node:stream/promises';
+import { finished, pipeline } from 'node:stream/promises';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { RemoteStore } from './artifact-store.js';
 import { CacheArchiveSizeError, CacheIntegrityError, type LocalStore } from './local-store.js';
@@ -352,11 +352,27 @@ export async function startServer(options: {
             errorCode: errorCode(error),
             durationMs: performance.now() - started,
           });
-          res
-            .writeHead(options.failOpen ? HttpStatus.Ok : HttpStatus.PayloadTooLarge, {
-              Connection: 'close',
-            })
-            .end();
+          res.writeHead(options.failOpen ? HttpStatus.Ok : HttpStatus.PayloadTooLarge, {
+            Connection: 'close',
+            'Content-Length': 0,
+          });
+
+          // Flush the empty response before closing so clients still sending data can receive it.
+          res.flushHeaders();
+
+          if (!req.readableEnded && !req.destroyed) {
+            try {
+              req.resume();
+              await finished(req, { cleanup: true, signal: controller.signal });
+            } catch {
+              res.destroy();
+              return;
+            }
+          }
+
+          if (!res.destroyed) {
+            res.end();
+          }
           return;
         }
 

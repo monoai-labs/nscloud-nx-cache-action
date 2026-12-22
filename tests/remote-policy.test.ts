@@ -9,49 +9,79 @@ import type { CacheEvent } from '../src/metrics.js';
 import { archiveNames, chunks, withTemporaryDirectory as sandbox } from './helpers.js';
 import { HttpMethod } from '../src/http.js';
 import { CacheTier, CacheOperation } from '../src/metrics.js';
-import { SECOND_MS } from '../src/units.js';
+import { MEBIBYTE, SECOND_MS } from '../src/units.js';
 
 type UploadMode = 'declared' | 'chunked' | 'unfinished chunked';
+
+interface UploadResponse {
+  status: number;
+  connection: string | undefined;
+  contentLength: string | undefined;
+}
 
 function oversizedUpload(
   url: string,
   headers: { authorization: string },
   mode: UploadMode,
   accepted: string,
-): Promise<{ status: number; connection: string | undefined }> {
+  extra: string,
+): Promise<UploadResponse> {
   return new Promise((resolve, reject) => {
+    let received: UploadResponse | undefined;
     const upload = request(
       url,
       {
         method: HttpMethod.Put,
         headers: {
           ...headers,
-          ...(mode === 'declared' ? { 'content-length': Buffer.byteLength(`${accepted}!`) } : {}),
+          ...(mode === 'declared'
+            ? { 'content-length': Buffer.byteLength(accepted) + Buffer.byteLength(extra) }
+            : {}),
         },
         signal: AbortSignal.timeout(5 * SECOND_MS),
       },
       (response) => {
         response.once('error', reject);
         response.once('end', () => {
-          upload.destroy();
-          resolve({ status: response.statusCode ?? 0, connection: response.headers.connection });
+          received = {
+            status: response.statusCode ?? 0,
+            connection: response.headers.connection,
+            contentLength: response.headers['content-length'],
+          };
+          if (mode === 'unfinished chunked') {
+            upload.destroy();
+          }
         });
         response.resume();
       },
     );
     upload.once('error', reject);
+    upload.once('close', () => {
+      if (!received || (mode !== 'unfinished chunked' && !upload.writableFinished)) {
+        reject(new Error('Oversized upload closed before completion'));
+        return;
+      }
+
+      resolve(received);
+    });
     upload.write(accepted);
-    upload.write('!');
+    upload.write(extra);
     if (mode !== 'unfinished chunked') {
       upload.end();
     }
   });
 }
 
-const uploadModes: UploadMode[] = ['declared', 'chunked', 'unfinished chunked'];
-for (const mode of uploadModes) {
+const uploads: { mode: UploadMode; extraBytes: number }[] = [
+  { mode: 'declared', extraBytes: 1 },
+  { mode: 'chunked', extraBytes: 1 },
+  { mode: 'unfinished chunked', extraBytes: 1 },
+  { mode: 'declared', extraBytes: MEBIBYTE },
+  { mode: 'chunked', extraBytes: MEBIBYTE },
+];
+for (const { mode, extraBytes } of uploads) {
   for (const strict of [false, true]) {
-    test(`configured ${strict ? 'strict' : 'fail-open'} discards ${mode} oversized PUTs`, () =>
+    test(`configured ${strict ? 'strict' : 'fail-open'} discards ${mode} PUTs ${extraBytes} byte(s) over the limit`, () =>
       sandbox(async (directory) => {
         const accepted = 'accepted';
         const maxBytes = Buffer.byteLength(accepted);
@@ -85,9 +115,11 @@ for (const mode of uploadModes) {
             headers,
             mode,
             accepted,
+            '!'.repeat(extraBytes),
           );
           assert.equal(response.status, strict ? 413 : 200);
           assert.equal(response.connection, 'close');
+          assert.equal(response.contentLength, '0');
           assert.deepEqual(
             events.map(({ operation, tier, hash, errorCode }) => ({
               operation,
